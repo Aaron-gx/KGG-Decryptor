@@ -332,26 +332,64 @@ fn sniff_ext(data: &[u8]) -> &'static str {
     else { "bin" }
 }
 
+/// 手机客户端会给文件追加音频后缀（如 "xxx.kgg.flac"），
+/// 这里剥掉这层外壳并返回真正的容器扩展名（小写）。
+/// 单文件解密、批量解密、目录监控都走这一个函数，避免三处判断不一致。
+pub(crate) fn container_ext(filename: &str) -> String {
+    const AUDIO_SUFFIXES: [&str; 7] = ["mp3", "flac", "ogg", "m4a", "aac", "wav", "dff"];
+    let mut name = filename;
+    if let Some((stem, outer)) = name.rsplit_once('.') {
+        if AUDIO_SUFFIXES.contains(&outer.to_ascii_lowercase().as_str()) {
+            name = stem;
+        }
+    }
+    name.rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// 去掉真实容器扩展名后的文件名，用作解密输出名。
+/// "song.kgg.flac" -> "song"，避免输出成 "song.kgg.mp3"。
+/// 只有剥掉外壳后确实得到受支持的容器扩展名才剥离，普通文件名原样返回。
+pub(crate) fn container_stem(filename: &str) -> String {
+    const AUDIO_SUFFIXES: [&str; 7] = ["mp3", "flac", "ogg", "m4a", "aac", "wav", "dff"];
+    if let Some((stem, outer)) = filename.rsplit_once('.') {
+        if AUDIO_SUFFIXES.contains(&outer.to_ascii_lowercase().as_str()) {
+            if let Some((inner_stem, inner_ext)) = stem.rsplit_once('.') {
+                if is_supported_audio_ext(inner_ext) {
+                    return inner_stem.to_string();
+                }
+            }
+            return filename.to_string();
+        }
+    }
+    match filename.rsplit_once('.') {
+        Some((stem, ext)) if is_supported_audio_ext(ext) => stem.to_string(),
+        _ => filename.to_string(),
+    }
+}
+
 fn is_supported_audio_ext(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
-            "kgg" | "kgm" | "kgma" | "vpr" | "ncm" | "kwm"
+            "kgg" | "kgm" | "kgma" | "vpr" | "kge" | "ncm" | "kwm"
             | "mflac" | "mflac0" | "mflac1" | "mgg" | "mgg0" | "mgg1" | "mggl"
             | "qmc0" | "qmc2" | "qmc3" | "qmc4" | "qmc6" | "qmc8"
             | "qmcflac" | "qmcogg" | "tkm"
     )
 }
 
-fn is_supported_watch_ext(ext: &str) -> bool {
-    is_supported_audio_ext(ext) || ext.eq_ignore_ascii_case("krc")
+/// 按完整文件名判断是否受支持，兼容双扩展名与 .kge。
+fn is_supported_audio_file(name: &str) -> bool {
+    is_supported_audio_ext(&container_ext(name))
+}
+
+fn is_supported_watch_file(name: &str) -> bool {
+    is_supported_audio_file(name) || container_ext(name) == "krc"
 }
 
 fn decrypt_watch_file(data: &[u8], path: &str) -> Result<(Vec<u8>, String), String> {
-    if path
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.eq_ignore_ascii_case("krc"))
-        .unwrap_or(false)
-    {
+    if container_ext(path) == "krc" {
         return Ok((decrypt_krc_bytes(data)?.into_bytes(), "lrc".into()));
     }
     formats::decrypt_file(data, path)
@@ -747,16 +785,16 @@ fn start_monitor(watch_dir: String, output_dir: String, state: tauri::State<'_, 
         if let Ok(event) = res {
             if !matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) { return; }
             for p in &event.paths {
-                if p.extension().map_or(false, |e| is_supported_watch_ext(&e.to_string_lossy())) {
+                if p.file_name().is_some_and(|n| is_supported_watch_file(&n.to_string_lossy())) {
                     let fp = p.clone(); let od = out_dir.clone(); let ah = app_h.clone();
-                    let fname = fp.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let fname = fp.file_name().map(|s| container_stem(&s.to_string_lossy())).unwrap_or_default();
                     let _ = ah.emit("monitor-event", MonitorEvent { event_type: "detect".into(), filename: fname.clone(), message: "detected".into() });
                     std::thread::spawn(move || {
                         if !wait_for_stable(&fp) { let _ = ah.emit("monitor-event", MonitorEvent { event_type: "error".into(), filename: fname, message: "timeout".into() }); return; }
                         match std::fs::read(&fp) {
                             Ok(data) => match decrypt_watch_file(&data, &fp.to_string_lossy()) {
                                 Ok((audio, fmt)) => {
-                                    let stem = fp.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("output".into());
+                                    let stem = fp.file_name().map(|s| container_stem(&s.to_string_lossy())).unwrap_or_else(|| "output".into());
                                     let out_path = Path::new(&od).join(stem + "." + &fmt);
                                     match std::fs::write(&out_path, &audio) {
                                         Ok(_) => { let _ = ah.emit("monitor-event", MonitorEvent { event_type: "success".into(), filename: fname, message: format!(".{}", fmt) }); }
@@ -821,7 +859,7 @@ fn run_audio_batch(
     for entry in entries {
         let entry = entry.map_err(|e| format!("读取目录项失败: {e}"))?;
         let path = entry.path();
-        if path.extension().is_some_and(|ext| is_supported_audio_ext(&ext.to_string_lossy()))
+        if path.file_name().is_some_and(|n| is_supported_audio_file(&n.to_string_lossy()))
             && entry.file_type().map_err(|e| format!("读取文件类型失败: {e}"))?.is_file()
         {
             supported_files.push(path);
@@ -837,7 +875,13 @@ fn run_audio_batch(
     on_progress(progress.clone());
 
     for path in supported_files {
-        let filename = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        // 用 container_stem 而不是 file_stem：".kgg.flac" 若用 file_stem 会得到 "song.kgg"，
+        // 输出就成了 "song.kgg.mp3"。
+        let filename = path
+            .file_name()
+            .map(|s| container_stem(&s.to_string_lossy()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "output".to_string());
         on_activity(MonitorEvent {
             event_type: "detect".into(), filename: filename.clone(), message: "batch".into(),
         });
@@ -1088,5 +1132,35 @@ mod tests {
         let map = parse_mmkv_ekey_map(&data);
         assert_eq!(map.get("a0ecaf4a296ba889e48f3ffb01d70a8d"), Some(&"YWJjZGVmZ2hpamtsbW5vcA==".to_string()));
         assert_eq!(map.get("11111111111111111111111111111111"), Some(&"YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=".to_string()));
+    }
+
+    #[test]
+    fn container_ext_strips_android_audio_suffix() {
+        assert_eq!(container_ext("song.kgg.flac"), "kgg");
+        assert_eq!(container_ext("song.kge.mp3"), "kge");
+        assert_eq!(container_ext("song.kgg"), "kgg");
+        assert_eq!(container_ext("song.KGE"), "kge");
+        assert_eq!(container_ext("noext"), "");
+    }
+
+    #[test]
+    fn container_stem_drops_audio_suffix_and_container_ext() {
+        assert_eq!(container_stem("song.kgg.flac"), "song");
+        assert_eq!(container_stem("song.kgg"), "song");
+        // 普通音频文件名不应被误伤
+        assert_eq!(container_stem("track.mp3"), "track.mp3");
+    }
+
+    #[test]
+    fn batch_and_monitor_accept_kge_and_double_extension() {
+        // 这是本次修复的核心：批量/监控以前只看末尾扩展名，会静默跳过这些文件。
+        assert!(is_supported_audio_file("song.kge"));
+        assert!(is_supported_audio_file("song.kgg.flac"));
+        assert!(is_supported_audio_file("song.KGE.mp3"));
+        assert!(is_supported_audio_file("song.ncm"));
+        assert!(is_supported_watch_file("lyric.krc"));
+        assert!(is_supported_watch_file("song.kgg.flac"));
+        assert!(!is_supported_audio_file("readme.txt"));
+        assert!(!is_supported_audio_file("song.mp3"));
     }
 }

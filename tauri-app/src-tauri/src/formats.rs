@@ -36,20 +36,8 @@ pub(super) fn decrypt_file_with_keys(
     keys: &super::AudioKeyCache,
 ) -> Result<(Vec<u8>, String), String> {
     // 手机客户端会给文件追加音频后缀（如 "xxx.kgg.flac"），先剥掉这层再匹配真实扩展名。
-    let base = filename
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .filter(|e| matches!(e.as_str(), "mp3" | "flac" | "ogg" | "m4a" | "aac" | "wav" | "dff"))
-        .map(|_| {
-            filename
-                .strip_suffix(&filename[filename.rfind('.').unwrap()..])
-                .unwrap_or(filename)
-        })
-        .unwrap_or(filename);
-    let ext = base
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
+    // 与批量/监控共用 container_ext，避免三处判断不一致。
+    let ext = super::container_ext(filename);
 
     match ext.as_str() {
         "kgg" => super::decrypt_kgg_bytes(data, keys),
