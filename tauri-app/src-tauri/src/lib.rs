@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use tauri::Emitter;
 
 mod formats;
+mod transcode;
 
 const PAGE_SIZE: usize = 0x400;
 const SQLITE_HEADER: &[u8] = b"SQLite format 3\x00";
@@ -755,13 +756,31 @@ fn decrypt_kgg(file_data: Vec<u8>, filename: String) -> Result<DecryptResultData
 /// 扩展界面使用的统一解码入口。
 /// 旧的 `decrypt_kgg` 命令保留为兼容旧前端的别名。
 #[tauri::command]
-fn decrypt_file(file_data: Vec<u8>, filename: String) -> Result<DecryptResultData, String> {
+fn decrypt_file(file_data: Vec<u8>, filename: String, format: Option<String>) -> Result<DecryptResultData, String> {
+    let target = transcode::OutputFormat::parse(format.as_deref().unwrap_or(""));
     let (audio, fmt) = formats::decrypt_file(&file_data, &filename)?;
+    let (audio, fmt) = apply_output_format(audio, fmt, target)?;
     let title = std::path::Path::new(&filename)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or(filename);
     Ok(DecryptResultData { audio, format: fmt, title })
+}
+
+/// 按用户选择的目标格式处理解密后的音频。
+/// `Original` 原样返回；`Mp3` 解码后重新编码为 MP3。
+fn apply_output_format(audio: Vec<u8>, fmt: String, target: transcode::OutputFormat) -> Result<(Vec<u8>, String), String> {
+    match target {
+        transcode::OutputFormat::Original => Ok((audio, fmt)),
+        transcode::OutputFormat::Mp3 => {
+            // 本来就是 MP3 就不重复编码，避免二次有损压缩。
+            if fmt.eq_ignore_ascii_case("mp3") {
+                return Ok((audio, fmt));
+            }
+            let mp3 = transcode::transcode_to_mp3(&audio)?;
+            Ok((mp3, "mp3".to_string()))
+        }
+    }
 }
 
 #[tauri::command]
@@ -776,7 +795,8 @@ fn get_songs() -> SongListResult {
 }
 
 #[tauri::command]
-fn start_monitor(watch_dir: String, output_dir: String, state: tauri::State<'_, std::sync::Mutex<MonitorState>>, app: tauri::AppHandle) -> Result<String, String> {
+fn start_monitor(watch_dir: String, output_dir: String, format: Option<String>, state: tauri::State<'_, std::sync::Mutex<MonitorState>>, app: tauri::AppHandle) -> Result<String, String> {
+    let target_format = transcode::OutputFormat::parse(format.as_deref().unwrap_or(""));
     std::fs::create_dir_all(&output_dir).map_err(|e| format!("创建输出目录失败: {e}"))?;
     { let mut s = state.lock().unwrap(); s.watcher = None; }
     let out_dir = output_dir.clone();
@@ -794,11 +814,18 @@ fn start_monitor(watch_dir: String, output_dir: String, state: tauri::State<'_, 
                         match std::fs::read(&fp) {
                             Ok(data) => match decrypt_watch_file(&data, &fp.to_string_lossy()) {
                                 Ok((audio, fmt)) => {
-                                    let stem = fp.file_name().map(|s| container_stem(&s.to_string_lossy())).unwrap_or_else(|| "output".into());
-                                    let out_path = Path::new(&od).join(stem + "." + &fmt);
-                                    match std::fs::write(&out_path, &audio) {
-                                        Ok(_) => { let _ = ah.emit("monitor-event", MonitorEvent { event_type: "success".into(), filename: fname, message: format!(".{}", fmt) }); }
-                                        Err(e) => { let _ = ah.emit("monitor-event", MonitorEvent { event_type: "error".into(), filename: fname, message: format!("save: {}", e) }); }
+                                    // 监控线程固定使用启动时的转码设置。
+                                    let converted = apply_output_format(audio, fmt, target_format);
+                                    match converted {
+                                        Ok((audio, fmt)) => {
+                                            let stem = fp.file_name().map(|s| container_stem(&s.to_string_lossy())).unwrap_or_else(|| "output".into());
+                                            let out_path = Path::new(&od).join(stem + "." + &fmt);
+                                            match std::fs::write(&out_path, &audio) {
+                                                Ok(_) => { let _ = ah.emit("monitor-event", MonitorEvent { event_type: "success".into(), filename: fname, message: format!(".{}", fmt) }); }
+                                                Err(e) => { let _ = ah.emit("monitor-event", MonitorEvent { event_type: "error".into(), filename: fname, message: format!("save: {}", e) }); }
+                                            }
+                                        }
+                                        Err(e) => { let _ = ah.emit("monitor-event", MonitorEvent { event_type: "error".into(), filename: fname, message: e }); }
                                     }
                                 }
                                 Err(e) => { let _ = ah.emit("monitor-event", MonitorEvent { event_type: "error".into(), filename: fname, message: e }); }
@@ -825,11 +852,13 @@ async fn batch_decrypt(
     input_dir: String,
     output_dir: String,
     job_id: String,
+    format: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<BatchResult, String> {
+    let target = transcode::OutputFormat::parse(format.as_deref().unwrap_or(""));
     tauri::async_runtime::spawn_blocking(move || {
         run_audio_batch(
-            Path::new(&input_dir), Path::new(&output_dir), job_id,
+            Path::new(&input_dir), Path::new(&output_dir), job_id, target,
             |event| { let _ = app.emit("batch-progress", event); },
             |event| { let _ = app.emit("monitor-event", event); },
         )
@@ -842,6 +871,7 @@ fn run_audio_batch(
     input_dir: &Path,
     output_dir: &Path,
     job_id: String,
+    target_format: transcode::OutputFormat,
     mut on_progress: impl FnMut(BatchProgress),
     mut on_activity: impl FnMut(MonitorEvent),
 ) -> Result<BatchResult, String> {
@@ -888,6 +918,7 @@ fn run_audio_batch(
         let result = (|| {
             let data = std::fs::read(&path).map_err(|e| format!("read: {e}"))?;
             let (audio, format) = formats::decrypt_file_with_keys(&data, &path.to_string_lossy(), &keys)?;
+            let (audio, format) = apply_output_format(audio, format, target_format)?;
             let saved_name = write_unique_audio(&canonical_output, &filename, &format, &audio)
                 .map_err(|e| format!("save: {e}"))?;
             Ok::<_, String>((format, saved_name))
@@ -986,7 +1017,8 @@ mod batch_tests {
 
         let mut events = Vec::new();
         let result = run_audio_batch(
-            input.path(), output.path(), "fixture".into(), |event| events.push(event), |_| {},
+            input.path(), output.path(), "fixture".into(), transcode::OutputFormat::Original,
+            |event| events.push(event), |_| {},
         )
         .unwrap();
         assert_eq!((result.total, result.succeeded, result.failed), (2, 1, 1));
@@ -1004,7 +1036,10 @@ mod batch_tests {
     #[test]
     fn batch_refuses_the_same_directory_through_an_alias() {
         let dir = tempfile::tempdir().unwrap();
-        let result = run_audio_batch(dir.path(), &dir.path().join("."), "fixture".into(), |_| {}, |_| {});
+        let result = run_audio_batch(
+            dir.path(), &dir.path().join("."), "fixture".into(), transcode::OutputFormat::Original,
+            |_| {}, |_| {},
+        );
         assert!(result.is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }

@@ -88,6 +88,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans
 .upload-zone .link{color:var(--accent);font-weight:600}
 .upload-zone .hint{font-size:12px;color:var(--text-muted);margin-top:8px;position:relative}
 .file-list{display:flex;flex-direction:column;gap:10px;margin-top:14px}
+.output-format-row{display:flex;align-items:center;gap:10px;margin-top:14px}
+.output-format-label{font-size:12px;color:var(--text-muted);flex-shrink:0}
+.output-format-select{flex:1;max-width:280px;background:var(--bg-input);border:1px solid var(--border);border-radius:8px;padding:8px 12px;color:var(--text-secondary);font-size:13px;outline:none;cursor:pointer}
+.output-format-select:focus{border-color:var(--accent);color:var(--text-primary)}
 .file-item{display:flex;align-items:center;gap:14px;padding:14px 16px;background:var(--bg-card);border:1px solid var(--border);border-radius:var(--radius-sm);transition:border-color 0.2s}
 .file-item:hover{border-color:var(--border-hover)}
 .file-item .ficon{width:20px;height:20px;flex-shrink:0;color:var(--text-muted)}
@@ -178,6 +182,13 @@ html[data-theme="light"] .theme-toggle .moon{display:none}
         <div class="hint">支持 KGG / KGM / KGMA / VPR / NCM / KWM / QMC / 旧式 MFLAC / MGG 音乐，以及 KRC 歌词</div>
         <input type="file" id="input" multiple accept=".kgg,.kgm,.kgma,.vpr,.kge,.ncm,.kwm,.qmc0,.qmc2,.qmc3,.qmc4,.qmc6,.qmc8,.qmcflac,.qmcogg,.tkm,.mflac,.mflac0,.mflac1,.mgg,.mgg0,.mgg1,.mggl,.krc,.flac,.mp3,.ogg,.m4a,.aac,.wav" hidden>
       </div>
+      <div class="output-format-row">
+        <label class="output-format-label" for="manualFormat">导出格式</label>
+        <select class="output-format-select" id="manualFormat">
+          <option value="original">原始格式（不转码，推荐）</option>
+          <option value="mp3">MP3（192 kbps）</option>
+        </select>
+      </div>
       <div class="file-list" id="list"></div>
     </section>
 
@@ -202,6 +213,13 @@ html[data-theme="light"] .theme-toggle .moon{display:none}
           <span class="path-label">输出目录</span>
           <input type="text" class="path-input" id="outputInput" placeholder="解密后保存位置" />
           <button class="btn-browse" id="outputBrowse"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></button>
+        </div>
+        <div class="path-row">
+          <span class="path-label">导出格式</span>
+          <select class="output-format-select" id="monitorFormat" style="max-width:none;flex:1">
+            <option value="original">原始格式（不转码，推荐）</option>
+            <option value="mp3">MP3（192 kbps）</option>
+          </select>
         </div>
       </div>
       <div class="card">
@@ -284,6 +302,7 @@ var zone=document.getElementById('zone'),input=document.getElementById('input'),
 var monToggle=document.getElementById('monToggle'),monCard=document.getElementById('monCard'),monStatus=document.getElementById('monStatus'),monFeed=document.getElementById('monFeed'),navMonitor=document.getElementById('navMonitor');
 var watchInput=document.getElementById('watchInput'),outputInput=document.getElementById('outputInput'),watchBrowse=document.getElementById('watchBrowse'),outputBrowse=document.getElementById('outputBrowse');
 var batchBtn=document.getElementById('batchBtn'),batchStatus=document.getElementById('batchStatus');
+var manualFormat=document.getElementById('manualFormat'),monitorFormat=document.getElementById('monitorFormat');
 var batchProgress=document.getElementById('batchProgress'),batchProgressBar=document.getElementById('batchProgressBar');
 var batchProgressCount=document.getElementById('batchProgressCount'),batchProgressOutcome=document.getElementById('batchProgressOutcome'),batchProgressFile=document.getElementById('batchProgressFile');
 var monitorOn=false, activeBatchJobId=null;
@@ -305,8 +324,13 @@ function formatDuration(ms){if(!ms)return'--:--';var s=Math.floor(ms/1000);retur
 function formatBitrate(br){return br?Math.round(br/1000)+' kbps':''}
 function fileToUint8(file){return new Promise(function(resolve,reject){var r=new FileReader();r.onload=function(){resolve(new Uint8Array(r.result))};r.onerror=reject;r.readAsArrayBuffer(file)})}
 function downloadBytes(data,name){var blob=new Blob([data]);var url=URL.createObjectURL(blob);var a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(function(){URL.revokeObjectURL(url)},1000)}
-function savePaths(){try{localStorage.setItem('watchDir',watchInput.value);localStorage.setItem('outputDir',outputInput.value)}catch(e){}}
-function loadPaths(){try{watchInput.value=localStorage.getItem('watchDir')||'';outputInput.value=localStorage.getItem('outputDir')||''}catch(e){}}
+function savePaths(){try{localStorage.setItem('watchDir',watchInput.value);localStorage.setItem('outputDir',outputInput.value);localStorage.setItem('monitorFormat',monitorFormat.value)}catch(e){}}
+function loadPaths(){try{watchInput.value=localStorage.getItem('watchDir')||'';outputInput.value=localStorage.getItem('outputDir')||'';
+  var mf=localStorage.getItem('monitorFormat');if(mf)monitorFormat.value=mf;
+  var manualFmt=localStorage.getItem('manualFormat');if(manualFmt)manualFormat.value=manualFmt
+}catch(e){}}
+manualFormat.addEventListener('change',function(){try{localStorage.setItem('manualFormat',manualFormat.value)}catch(e){}});
+monitorFormat.addEventListener('change',savePaths);
 function addActivity(type,name,msg){
   var item=document.createElement('div');item.className='activity-item';
   var dotClass=type==='success'?'success':type==='error'?'error':'detect';
@@ -337,15 +361,15 @@ monToggle.addEventListener('click',async function(){
     if(!wd){showToast('请设置监听目录');return}
     if(!od){od=wd;outputInput.value=wd}
     try{
-      await invoke('start_monitor',{watchDir:wd,outputDir:od});
+      await invoke('start_monitor',{watchDir:wd,outputDir:od,format:monitorFormat.value});
       monitorOn=true;monToggle.classList.add('on');monCard.classList.add('active');monStatus.textContent='监控中 · '+wd;navMonitor.classList.add('running');
-      watchInput.disabled=true;outputInput.disabled=true;watchBrowse.disabled=true;outputBrowse.disabled=true;
+      watchInput.disabled=true;outputInput.disabled=true;watchBrowse.disabled=true;outputBrowse.disabled=true;monitorFormat.disabled=true;
       showToast('自动监控已开启');
     }catch(e){showToast('启动失败: '+e)}
   }else{
     try{
       await invoke('stop_monitor');monitorOn=false;monToggle.classList.remove('on');monCard.classList.remove('active');monStatus.textContent='未启用';navMonitor.classList.remove('running');
-      watchInput.disabled=false;outputInput.disabled=false;if(isTauri&&dialog){watchBrowse.disabled=false;outputBrowse.disabled=false}
+      watchInput.disabled=false;outputInput.disabled=false;monitorFormat.disabled=false;if(isTauri&&dialog){watchBrowse.disabled=false;outputBrowse.disabled=false}
       showToast('自动监控已关闭');
     }catch(e){showToast('停止失败: '+e)}
   }
@@ -386,7 +410,7 @@ batchBtn.addEventListener('click',async function(){
       showBatchProgress(p.processed,p.total,p.succeeded,p.failed,p.currentFile);
     });
     batchStatus.textContent='批量处理中…';
-    var r=await invoke('batch_decrypt',{inputDir:id,outputDir:od,jobId:jobId});
+    var r=await invoke('batch_decrypt',{inputDir:id,outputDir:od,jobId:jobId,format:monitorFormat.value});
     showBatchProgress(r.succeeded+r.failed,r.total,r.succeeded,r.failed,'');
     batchStatus.textContent=r.total?'批量解密完成':'没有找到可转换的音乐文件';
     showToast('批量解密完成: '+r.succeeded+'成功, '+r.failed+'失败');
@@ -449,7 +473,7 @@ async function processFile(file,item){
         statusEl.className='status done';statusEl.textContent='已保存';
         item.querySelector('.fmeta').textContent=formatSize(file.size)+' → LRC';
       }else{
-        var result=await invoke('decrypt_file',{fileData:Array.from(bytes),filename:file.name});
+        var result=await invoke('decrypt_file',{fileData:Array.from(bytes),filename:file.name,format:manualFormat.value});
         downloadBytes(new Uint8Array(result.audio),result.title+'.'+result.format);
         statusEl.className='status done';statusEl.textContent='已保存';
         item.querySelector('.fmeta').textContent=formatSize(file.size)+' → '+formatSize(result.audio.length);
